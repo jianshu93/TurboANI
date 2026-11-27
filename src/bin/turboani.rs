@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         .version(env!("CARGO_PKG_VERSION"))
         .about(
             "Super-fast ANI with SIMD minimizers, tabulation hashing, compact lookup indexing, efficient candidate window screening \
-             and bitset rolling bottom-s sketch order statistics over winnowed minimizers",
+             and query-ranked gap-count rolling bottom-s sketches over winnowed minimizers",
         )
         .arg(
             Arg::new("query")

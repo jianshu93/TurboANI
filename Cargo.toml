@@ -1,11 +1,11 @@
 [package]
 name = "turboani"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 default-run = "turboani"
 repository = "https://github.com/jianshu93/TurboANI.git"
 license = "MIT"
-description = "Super-fast ANI estimation with SIMD minimizers, efficient candidate window screening and bitset rolling bottom-s sketch order statistics over winnowed minimizers"
+description = "Super-fast ANI estimation with SIMD minimizers, efficient candidate window screening and query-ranked gap-count rolling bottom-s sketch order statistics over winnowed minimizers"
 keywords = ["ANI", "minimizers", "mapping", "MinHash", "alignment"]
 
 [features]

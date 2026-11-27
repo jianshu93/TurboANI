@@ -30,6 +30,7 @@ pub(crate) struct L2Stats {
     pub(crate) distance_ns: u128,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexedMinimizer {
     pub(crate) wpos: Offset,
@@ -42,11 +43,13 @@ pub(crate) struct IndexedMinimizer {
 /// from `map_fragment` and reset per candidate rather than rebuilt.
 #[derive(Debug, Default)]
 pub(crate) struct L2Scratch {
-    coords: Vec<HashValue>,
-    indexed: Vec<IndexedMinimizer>,
-    ref_by_hash: Vec<(HashValue, u32)>,
-    query_slots: Vec<u32>,
-    mapper: BitsetBottomSketchSlideMapper,
+    rank_indexed: Vec<RankIndexedMinimizer>,
+    local_keys: Vec<HashValue>,
+    local_groups: Vec<u32>,
+    local_stamps: Vec<u32>,
+    local_epoch: u32,
+    group_gaps: Vec<u32>,
+    rank_mapper: QueryRankSlideMapper,
 }
 
 impl L2Scratch {
@@ -55,8 +58,135 @@ impl L2Scratch {
     }
 }
 
-// Maintains the classic bottom-k union sketch exactly as an L2
-// reference window slides
+const QUERY_TOKEN: u32 = 1 << 31;
+const TOKEN_INDEX_MASK: u32 = QUERY_TOKEN - 1;
+
+#[derive(Debug, Clone, Copy)]
+struct RankIndexedMinimizer {
+    wpos: Offset,
+    token: u32,
+}
+
+/// Exact bottom-s maintenance after partitioning reference-only hashes into
+/// the gaps between sorted query hashes.
+///
+/// If `g[b]` is the number of active distinct reference-only hashes in gap b,
+/// then the number p of query hashes in bottom-s is the smallest p satisfying
+/// `p + sum(g[0..=p]) >= s`. One unique insertion or deletion moves p by at
+/// most one, so every slide event remains O(1).
+#[derive(Debug, Default)]
+struct QueryRankSlideMapper {
+    query_ref_count: Vec<u32>,
+    group_ref_count: Vec<u32>,
+    gap_count: Vec<u32>,
+    included_queries: usize,
+    prefix_gap_count: usize,
+    shared: usize,
+}
+
+impl QueryRankSlideMapper {
+    fn reset(&mut self, query_len: usize, group_len: usize) {
+        self.query_ref_count.clear();
+        self.query_ref_count.resize(query_len, 0);
+        self.group_ref_count.clear();
+        self.group_ref_count.resize(group_len, 0);
+        self.gap_count.clear();
+        self.gap_count.resize(query_len + 1, 0);
+        self.included_queries = query_len;
+        self.prefix_gap_count = 0;
+        self.shared = 0;
+    }
+
+    #[inline]
+    fn shared(&self) -> usize {
+        self.shared
+    }
+
+    #[inline]
+    fn insert_ref(&mut self, token: u32, group_gaps: &[u32]) {
+        if token & QUERY_TOKEN != 0 {
+            let query_idx = (token & TOKEN_INDEX_MASK) as usize;
+            let count = &mut self.query_ref_count[query_idx];
+            if *count == 0 && query_idx < self.included_queries {
+                self.shared += 1;
+            }
+            *count += 1;
+            return;
+        }
+
+        let group_idx = token as usize;
+        let count = &mut self.group_ref_count[group_idx];
+        if *count != 0 {
+            *count += 1;
+            return;
+        }
+        *count = 1;
+
+        let gap = group_gaps[group_idx] as usize;
+        self.gap_count[gap] += 1;
+        if gap <= self.included_queries {
+            self.prefix_gap_count += 1;
+        }
+
+        let p = self.included_queries;
+        if p != 0 {
+            let preceding_gap_count = self.prefix_gap_count - self.gap_count[p] as usize;
+            if (p - 1) + preceding_gap_count >= self.query_ref_count.len() {
+                let removed_query = p - 1;
+                if self.query_ref_count[removed_query] != 0 {
+                    self.shared -= 1;
+                }
+                self.included_queries = removed_query;
+                self.prefix_gap_count = preceding_gap_count;
+            }
+        }
+    }
+
+    #[inline]
+    fn delete_ref(&mut self, token: u32, group_gaps: &[u32]) {
+        if token & QUERY_TOKEN != 0 {
+            let query_idx = (token & TOKEN_INDEX_MASK) as usize;
+            let count = &mut self.query_ref_count[query_idx];
+            if *count == 0 {
+                return;
+            }
+            *count -= 1;
+            if *count == 0 && query_idx < self.included_queries {
+                self.shared -= 1;
+            }
+            return;
+        }
+
+        let group_idx = token as usize;
+        let count = &mut self.group_ref_count[group_idx];
+        if *count == 0 {
+            return;
+        }
+        *count -= 1;
+        if *count != 0 {
+            return;
+        }
+
+        let gap = group_gaps[group_idx] as usize;
+        self.gap_count[gap] -= 1;
+        if gap <= self.included_queries {
+            self.prefix_gap_count -= 1;
+        }
+
+        let p = self.included_queries;
+        if p < self.query_ref_count.len() && p + self.prefix_gap_count < self.query_ref_count.len()
+        {
+            if self.query_ref_count[p] != 0 {
+                self.shared += 1;
+            }
+            self.included_queries = p + 1;
+            self.prefix_gap_count += self.gap_count[p + 1] as usize;
+        }
+    }
+}
+
+// Retained as the differential-test oracle for the query-ranked mapper.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct BitsetBottomSketchSlideMapper {
     query_present: Vec<u8>,
@@ -66,6 +196,7 @@ pub(crate) struct BitsetBottomSketchSlideMapper {
     shared: usize,
 }
 
+#[cfg(test)]
 impl BitsetBottomSketchSlideMapper {
     /// Point the mapper at a new coordinate universe, reusing the existing
     /// allocations. `query_slots` holds the coordinate index of each query
@@ -112,13 +243,6 @@ impl BitsetBottomSketchSlideMapper {
     #[inline]
     pub(crate) fn shared(&self) -> usize {
         self.shared
-    }
-
-    #[inline]
-    fn insert_ref_range(&mut self, minimizers: &[IndexedMinimizer]) {
-        for minimizer in minimizers {
-            self.insert_ref(minimizer.coord_idx);
-        }
     }
 
     #[inline]
@@ -181,12 +305,14 @@ impl BitsetBottomSketchSlideMapper {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct SummaryBitSet {
     words: Vec<u64>,
     summary: Vec<u64>,
 }
 
+#[cfg(test)]
 impl SummaryBitSet {
     #[cfg(test)]
     pub(crate) fn new(len: usize) -> Self {
@@ -311,6 +437,7 @@ impl SummaryBitSet {
 }
 
 #[inline]
+#[cfg(test)]
 fn highest_set_bit(word: u64) -> usize {
     63 - word.leading_zeros() as usize
 }
@@ -332,6 +459,7 @@ fn highest_set_bit(word: u64) -> usize {
 ///
 /// `coords` is identical to sorting the union directly: both are the ascending
 /// unique union of the same multiset.
+#[cfg(test)]
 pub(crate) fn build_indexed_minimizers_into(
     query_hashes: &[HashValue],
     reference_universe: &[Minimizer],
@@ -417,6 +545,95 @@ pub(crate) fn build_indexed_minimizers(
     (coords, indexed)
 }
 
+impl L2Scratch {
+    fn begin_local_groups(&mut self, expected_items: usize) {
+        let capacity = expected_items.saturating_mul(2).max(8).next_power_of_two();
+        if self.local_keys.len() < capacity {
+            self.local_keys.resize(capacity, 0);
+            self.local_groups.resize(capacity, 0);
+            self.local_stamps.resize(capacity, 0);
+            self.local_stamps.fill(0);
+            self.local_epoch = 1;
+        } else {
+            self.local_epoch = self.local_epoch.wrapping_add(1);
+            if self.local_epoch == 0 {
+                self.local_stamps.fill(0);
+                self.local_epoch = 1;
+            }
+        }
+        self.group_gaps.clear();
+    }
+
+    #[inline]
+    fn query_rank(
+        query_hashes: &[HashValue],
+        hash_prefix: &[u32; 257],
+        hash: HashValue,
+    ) -> (usize, bool) {
+        let bucket = (hash >> 56) as usize;
+        let lo = hash_prefix[bucket] as usize;
+        let hi = hash_prefix[bucket + 1] as usize;
+        let rank = lo + query_hashes[lo..hi].partition_point(|&query_hash| query_hash < hash);
+        (rank, rank < hi && query_hashes[rank] == hash)
+    }
+
+    #[inline]
+    fn local_group_for(&mut self, hash: HashValue, gap: usize) -> u32 {
+        let mask = self.local_keys.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            if self.local_stamps[slot] != self.local_epoch {
+                debug_assert!(self.group_gaps.len() < QUERY_TOKEN as usize);
+                let group = self.group_gaps.len() as u32;
+                self.local_stamps[slot] = self.local_epoch;
+                self.local_keys[slot] = hash;
+                self.local_groups[slot] = group;
+                self.group_gaps.push(gap as u32);
+                return group;
+            }
+            if self.local_keys[slot] == hash {
+                return self.local_groups[slot];
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn rank_token(
+        &mut self,
+        query_hashes: &[HashValue],
+        hash_prefix: &[u32; 257],
+        hash: HashValue,
+    ) -> u32 {
+        let (query_rank, is_query_hash) = Self::query_rank(query_hashes, hash_prefix, hash);
+        if is_query_hash {
+            debug_assert!(query_rank < QUERY_TOKEN as usize);
+            QUERY_TOKEN | query_rank as u32
+        } else {
+            self.local_group_for(hash, query_rank)
+        }
+    }
+
+    fn build_rank_indexed(
+        &mut self,
+        query_hashes: &[HashValue],
+        hash_prefix: &[u32; 257],
+        reference_universe: &[Minimizer],
+    ) {
+        self.begin_local_groups(reference_universe.len());
+        self.rank_indexed.clear();
+        self.rank_indexed.reserve(reference_universe.len());
+
+        for minimizer in reference_universe {
+            let token = self.rank_token(query_hashes, hash_prefix, minimizer.hash);
+            self.rank_indexed.push(RankIndexedMinimizer {
+                wpos: minimizer.wpos,
+                token,
+            });
+        }
+    }
+}
+
 pub(crate) fn do_l2_mapping(
     query: &QuerySketch,
     candidate: L1Candidate,
@@ -426,16 +643,16 @@ pub(crate) fn do_l2_mapping(
     scratch: &mut L2Scratch,
 ) -> Result<(Option<MappingResult>, L2Stats)> {
     if config.minimizer_mode == MinimizerMode::ScalarMinmer {
-        return do_l2_mapping_minmer_intervals(query, candidate, reference, config);
+        return do_l2_mapping_minmer_intervals(query, candidate, reference, config, scratch);
     }
-    do_l2_mapping_bitset_exact(query, candidate, reference, config, window_size, scratch)
+    do_l2_mapping_query_rank_exact(query, candidate, reference, config, window_size, scratch)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct MinmerL2Event {
     pos: Offset,
     is_start: bool,
-    coord_idx: usize,
+    token: u32,
 }
 
 fn do_l2_mapping_minmer_intervals(
@@ -443,6 +660,7 @@ fn do_l2_mapping_minmer_intervals(
     candidate: L1Candidate,
     reference: &ReferenceIndex,
     config: &AniConfig,
+    scratch: &mut L2Scratch,
 ) -> Result<(Option<MappingResult>, L2Stats)> {
     let mut stats = L2Stats::default();
     let Some(window_kmers) = query.len.checked_sub(config.kmer_size).map(|v| v + 1) else {
@@ -481,57 +699,49 @@ fn do_l2_mapping_minmer_intervals(
         return Ok((None, stats));
     }
 
-    let mut coords = Vec::with_capacity(query.unique_hashes.len() + overlapping.len());
-    coords.extend_from_slice(&query.unique_hashes);
-    coords.extend(overlapping.iter().map(|iv| iv.hash));
-    coords.sort_unstable();
-    coords.dedup();
-    stats.coord_count = coords.len();
     stats.reference_minimizers = overlapping.len();
     stats.windows = (candidate_end_exclusive - candidate_start) as u64;
 
-    // The minmer path is the FastANI-parity experiment, not the hot path, so
-    // it keeps its own short-lived mapper rather than sharing the scratch.
-    let mut slide_map = BitsetBottomSketchSlideMapper::default();
-    let query_slots = query
-        .unique_hashes
-        .iter()
-        .map(|hash| {
-            coords
-                .binary_search(hash)
-                .expect("query hash must be in coordinate universe") as u32
-        })
-        .collect::<Vec<_>>();
-    slide_map.reset(coords.len(), &query_slots);
+    scratch.begin_local_groups(overlapping.len());
+    let mut initial_tokens = Vec::new();
     let mut events = Vec::new();
     for interval in overlapping {
-        let coord_idx = coords
-            .binary_search(&interval.hash)
-            .expect("minmer interval hash must be in local coordinate universe");
+        let token = scratch.rank_token(&query.unique_hashes, &query.hash_prefix, interval.hash);
         if interval.start <= candidate_start && interval.end > candidate_start {
-            slide_map.insert_ref(coord_idx);
+            initial_tokens.push(token);
         } else if interval.start > candidate_start && interval.start < candidate_end_exclusive {
             events.push(MinmerL2Event {
                 pos: interval.start,
                 is_start: true,
-                coord_idx,
+                token,
             });
         }
         if interval.end > candidate_start && interval.end < candidate_end_exclusive {
             events.push(MinmerL2Event {
                 pos: interval.end,
                 is_start: false,
-                coord_idx,
+                token,
             });
         }
     }
     events.sort_unstable();
 
+    let L2Scratch {
+        group_gaps,
+        rank_mapper: slide_map,
+        ..
+    } = scratch;
+    stats.coord_count = query.unique_hashes.len() + group_gaps.len();
+    slide_map.reset(query.unique_hashes.len(), group_gaps.len());
+    for token in initial_tokens {
+        slide_map.insert_ref(token, group_gaps);
+    }
+
     let mut best_shared = 0usize;
     let mut first_best_pos: Option<Offset> = None;
     let mut last_best_pos: Option<Offset> = None;
     update_minmer_best(
-        &slide_map,
+        slide_map.shared(),
         candidate_start,
         next_event_or_end(&events, 0, candidate_end_exclusive).saturating_sub(1),
         &mut best_shared,
@@ -544,15 +754,15 @@ fn do_l2_mapping_minmer_intervals(
         let pos = events[idx].pos;
         while idx < events.len() && events[idx].pos == pos {
             if events[idx].is_start {
-                slide_map.insert_ref(events[idx].coord_idx);
+                slide_map.insert_ref(events[idx].token, group_gaps);
             } else {
-                slide_map.delete_ref(events[idx].coord_idx);
+                slide_map.delete_ref(events[idx].token, group_gaps);
             }
             idx += 1;
         }
         let span_end = next_event_or_end(&events, idx, candidate_end_exclusive).saturating_sub(1);
         update_minmer_best(
-            &slide_map,
+            slide_map.shared(),
             pos,
             span_end,
             &mut best_shared,
@@ -603,7 +813,7 @@ fn next_event_or_end(events: &[MinmerL2Event], idx: usize, end: Offset) -> Offse
 }
 
 fn update_minmer_best(
-    slide_map: &BitsetBottomSketchSlideMapper,
+    shared: usize,
     span_start: Offset,
     span_end: Offset,
     best_shared: &mut usize,
@@ -613,7 +823,6 @@ fn update_minmer_best(
     if span_end < span_start {
         return;
     }
-    let shared = slide_map.shared();
     if shared > *best_shared {
         *best_shared = shared;
         *first_best_pos = Some(span_start);
@@ -626,7 +835,7 @@ fn update_minmer_best(
     }
 }
 
-fn do_l2_mapping_bitset_exact(
+fn do_l2_mapping_query_rank_exact(
     query: &QuerySketch,
     candidate: L1Candidate,
     reference: &ReferenceIndex,
@@ -670,24 +879,18 @@ fn do_l2_mapping_bitset_exact(
         return Ok((None, stats));
     }
 
-    // Destructure so the coordinate universe can be read while the mapper is
-    // borrowed mutably -- they are disjoint fields of the same scratch.
-    let L2Scratch {
-        coords,
-        indexed: local_minimizers,
-        ref_by_hash,
-        query_slots,
-        mapper: slide_map,
-    } = scratch;
-    build_indexed_minimizers_into(
+    scratch.build_rank_indexed(
         &query.unique_hashes,
+        &query.hash_prefix,
         &reference.minimizers[sw_beg_abs..coord_end_abs],
-        coords,
-        local_minimizers,
-        ref_by_hash,
-        query_slots,
     );
-    stats.coord_count = coords.len();
+    let L2Scratch {
+        rank_indexed: local_minimizers,
+        group_gaps,
+        rank_mapper: slide_map,
+        ..
+    } = scratch;
+    stats.coord_count = query.unique_hashes.len() + group_gaps.len();
     stats.reference_minimizers = local_minimizers.len();
 
     let mut sw_beg = 0usize;
@@ -699,8 +902,10 @@ fn do_l2_mapping_bitset_exact(
         .min(local_minimizers.len());
     let mut sw_pos = local_minimizers[sw_beg].wpos;
 
-    slide_map.reset(coords.len(), query_slots);
-    slide_map.insert_ref_range(&local_minimizers[sw_beg..sw_end.min(local_minimizers.len())]);
+    slide_map.reset(query.unique_hashes.len(), group_gaps.len());
+    for minimizer in &local_minimizers[sw_beg..sw_end.min(local_minimizers.len())] {
+        slide_map.insert_ref(minimizer.token, group_gaps);
+    }
     let mut prev_beg = sw_beg;
     let mut prev_end = sw_end;
 
@@ -710,10 +915,10 @@ fn do_l2_mapping_bitset_exact(
 
     while sw_end < last_end && sw_beg < local_minimizers.len() && sw_pos <= candidate.range_end {
         if prev_beg != sw_beg {
-            slide_map.delete_ref(local_minimizers[prev_beg].coord_idx);
+            slide_map.delete_ref(local_minimizers[prev_beg].token, group_gaps);
         }
         if prev_end != sw_end {
-            slide_map.insert_ref(local_minimizers[prev_end].coord_idx);
+            slide_map.insert_ref(local_minimizers[prev_end].token, group_gaps);
         }
 
         stats.windows += 1;
@@ -792,4 +997,153 @@ fn do_l2_mapping_bitset_exact(
         }),
         stats,
     ))
+}
+
+#[cfg(test)]
+mod query_rank_tests {
+    use super::*;
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    fn hash_prefix(hashes: &[HashValue]) -> [u32; 257] {
+        let mut prefix = [0u32; 257];
+        for &hash in hashes {
+            prefix[((hash >> 56) as usize) + 1] += 1;
+        }
+        for index in 1..prefix.len() {
+            prefix[index] += prefix[index - 1];
+        }
+        prefix
+    }
+
+    #[test]
+    fn query_rank_mapper_matches_bitset_for_random_multiset_updates() {
+        let mut random = 0x1234_5678_9abc_def0u64;
+        for _ in 0..100 {
+            let mut query_hashes = (0..24)
+                .map(|_| next_random(&mut random))
+                .collect::<Vec<_>>();
+            query_hashes.sort_unstable();
+            query_hashes.dedup();
+
+            let mut reference = Vec::new();
+            for index in 0..96 {
+                let choose_query = next_random(&mut random) % 4 == 0;
+                let hash = if choose_query {
+                    query_hashes[next_random(&mut random) as usize % query_hashes.len()]
+                } else {
+                    next_random(&mut random)
+                };
+                reference.push(Minimizer {
+                    hash,
+                    seq_id: 0,
+                    wpos: index,
+                });
+            }
+
+            let (coords, indexed) = build_indexed_minimizers(&query_hashes, &reference);
+            let mut bitset = BitsetBottomSketchSlideMapper::for_universe(&query_hashes, &coords);
+
+            let mut scratch = L2Scratch::new();
+            scratch.build_rank_indexed(&query_hashes, &hash_prefix(&query_hashes), &reference);
+            scratch
+                .rank_mapper
+                .reset(query_hashes.len(), scratch.group_gaps.len());
+
+            let mut active = vec![false; reference.len()];
+            for _ in 0..2_000 {
+                let index = next_random(&mut random) as usize % reference.len();
+                if active[index] {
+                    bitset.delete_ref(indexed[index].coord_idx);
+                    scratch
+                        .rank_mapper
+                        .delete_ref(scratch.rank_indexed[index].token, &scratch.group_gaps);
+                } else {
+                    bitset.insert_ref(indexed[index].coord_idx);
+                    scratch
+                        .rank_mapper
+                        .insert_ref(scratch.rank_indexed[index].token, &scratch.group_gaps);
+                }
+                active[index] = !active[index];
+                assert_eq!(
+                    scratch.rank_mapper.shared(),
+                    bitset.shared(),
+                    "query-rank score diverged after a multiset update"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn query_rank_mapper_matches_bitset_for_minmer_interval_events() {
+        let query_hashes = vec![10, 30, 50, 70];
+        let intervals = [
+            (5, 0, 4),
+            (20, 0, 2),
+            (20, 2, 5),
+            (30, 1, 5),
+            (60, 2, 6),
+            (80, 3, 7),
+            (5, 4, 7),
+        ];
+
+        let mut coords = query_hashes.clone();
+        coords.extend(intervals.iter().map(|&(hash, _, _)| hash));
+        coords.sort_unstable();
+        coords.dedup();
+        let mut bitset = BitsetBottomSketchSlideMapper::for_universe(&query_hashes, &coords);
+
+        let mut scratch = L2Scratch::new();
+        scratch.begin_local_groups(intervals.len());
+        let prefix = hash_prefix(&query_hashes);
+        let tokens = intervals
+            .iter()
+            .map(|&(hash, _, _)| scratch.rank_token(&query_hashes, &prefix, hash))
+            .collect::<Vec<_>>();
+        scratch
+            .rank_mapper
+            .reset(query_hashes.len(), scratch.group_gaps.len());
+
+        let mut events = Vec::new();
+        for (index, &(hash, start, end)) in intervals.iter().enumerate() {
+            let coord = coords.binary_search(&hash).unwrap();
+            if start == 0 {
+                bitset.insert_ref(coord);
+                scratch
+                    .rank_mapper
+                    .insert_ref(tokens[index], &scratch.group_gaps);
+            } else {
+                events.push((start, true, coord, tokens[index]));
+            }
+            events.push((end, false, coord, tokens[index]));
+        }
+        events.sort_unstable();
+        assert_eq!(scratch.rank_mapper.shared(), bitset.shared());
+
+        let mut event_index = 0usize;
+        while event_index < events.len() {
+            let pos = events[event_index].0;
+            while event_index < events.len() && events[event_index].0 == pos {
+                let (_, is_start, coord, token) = events[event_index];
+                if is_start {
+                    bitset.insert_ref(coord);
+                    scratch.rank_mapper.insert_ref(token, &scratch.group_gaps);
+                } else {
+                    bitset.delete_ref(coord);
+                    scratch.rank_mapper.delete_ref(token, &scratch.group_gaps);
+                }
+                event_index += 1;
+            }
+            assert_eq!(
+                scratch.rank_mapper.shared(),
+                bitset.shared(),
+                "query-rank score diverged after minmer interval events at {pos}"
+            );
+        }
+    }
 }

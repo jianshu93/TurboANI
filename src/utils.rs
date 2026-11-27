@@ -429,8 +429,20 @@ pub(crate) struct QuerySketch {
     pub(crate) fragment_id: usize,
     pub(crate) len: usize,
     pub(crate) unique_hashes: Vec<HashValue>,
+    pub(crate) hash_prefix: [u32; 257],
     pub(crate) unique_seeds: Vec<QuerySeed>,
     pub(crate) distance_table: Arc<[DistanceEstimate]>,
+}
+
+fn build_hash_prefix(hashes: &[HashValue]) -> [u32; 257] {
+    let mut prefix = [0u32; 257];
+    for &hash in hashes {
+        prefix[((hash >> 56) as usize) + 1] += 1;
+    }
+    for index in 1..prefix.len() {
+        prefix[index] += prefix[index - 1];
+    }
+    prefix
 }
 
 impl CompactLookupIndex {
@@ -1639,10 +1651,13 @@ fn map_fragment(
     let distance_table = distance_cache.table_for(minimizers.len());
     counters.query_sketch_ns += sketch_start.elapsed().as_nanos();
 
+    let unique_hashes = minimizers.iter().map(|m| m.hash).collect::<Vec<_>>();
+    let hash_prefix = build_hash_prefix(&unique_hashes);
     let query_sketch = QuerySketch {
         fragment_id: fragment.seq_id,
         len: fragment.seq.len(),
-        unique_hashes: minimizers.iter().map(|m| m.hash).collect(),
+        unique_hashes,
+        hash_prefix,
         unique_seeds: minimizers
             .iter()
             .map(|m| QuerySeed {
@@ -2106,6 +2121,7 @@ mod tests {
             fragment_id: 0,
             len: 10,
             unique_hashes: vec![10, 20, 30],
+            hash_prefix: build_hash_prefix(&[10, 20, 30]),
             unique_seeds: Vec::new(),
             distance_table: Arc::from(build_distance_table(3, 1, DistanceModel::Poisson)),
         };

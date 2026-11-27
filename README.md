@@ -30,13 +30,13 @@ Key ideas:
 - `tab-hash::Tab64Twisted` for deterministic 64-bit tabulation-hashed minimizer. This step is a rehash to obtain true pseudo-randomness via twisted/simple tabulation hashing. 
 - Compact inverted minimizer index. It avoids HashMap's pointer-chasing and per-key vector overhead by flattening everything into two arrays with open-addressed slot lookup.
 - A MUMmer-style diagonal clustering followed by minimap2-style fast chaining for L1 candidate window screening.
-- A cache-friendly exact L2 bottom-s MinHash sketch slide mapper with local coordinate indices and a two-level bitset pivot.
+- A cache-friendly exact L2 bottom-s MinHash slide mapper using query-ranked gap counts.
 - Reuses precomputed distance tables so that the post-L2 distance calculation becomes a direct table lookup instead of repeated confidence-bound and Mash-distance calculations.
 - Efficient Rayon parallelism: work-stealing parallel iterators at multiple levels, including reference-genome indexing, query-genome mapping, and per-fragment L1/L2 mapping. The shared reference index is immutable, while fragment-level minimizers, candidate windows, L2 sliding state, mappings, and counters are worker-local, avoiding lock contention in the dominant mapping stages. This design gives fine-grained load balancing for highly uneven genome-pair workloads.
 
 
 
-L2 scoring uses a new mashmap-like incremental bottom-sketch slide mapper: a query fragment's unique minimizer seed the bottom-k union, and each candidate reference super-window is updated as the window slides. The active implementation uses local coordinate compression plus a summary bitset to move the bottom-k pivot with word-level operations instead of a tree lookup on every insert/delete.
+L2 scoring uses a new mashmap-like incremental bottom-sketch slide mapper: a query fragment's unique minimizers seed the bottom-s union, and each candidate reference super-window is updated as the window slides. The active implementation partitions reference-only hashes into the gaps between sorted query hashes. It maintains the number of active distinct hashes in each gap and the query prefix included in bottom-s, so each insert/delete updates the exact shared-hash score in constant time without rebuilding an ordered union or searching for a pivot.
 
 The final Mash distance and confidence-bound calculation is cached exactly by `(sketch_size, best_shared)`, so each L2 candidate performs a table lookup rather than recomputing the same binomial-bound math.
 
