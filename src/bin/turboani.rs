@@ -10,6 +10,11 @@ use turboani::{
     read_path_list, write_phylip_matrix, write_results, write_results_upper_triangle,
 };
 
+const TURBOANI_CITATIONS: &str = r#"
+For citing TurboANI, please see:
+    Zhao, J., McDonald, D., Patel, L., Wang, C., Gonzalez, A. and Knight, R., 2026. Homology-aware average nucleotide identity estimation at scale with TurboANI. bioRxiv, pp.2026-11.
+"#;
+
 fn main() -> Result<()> {
     println!("\n ************** initializing logger *****************\n");
     env_logger::Builder::from_default_env().init();
@@ -21,6 +26,8 @@ fn main() -> Result<()> {
             "Super-fast ANI with SIMD minimizers, tabulation hashing, compact lookup indexing, efficient candidate window screening \
              and query-ranked gap-count rolling bottom-s sketches over winnowed minimizers",
         )
+        .after_help(TURBOANI_CITATIONS)
+        .after_long_help(TURBOANI_CITATIONS)
         .arg(
             Arg::new("query")
                 .short('q')
