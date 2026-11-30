@@ -12,7 +12,7 @@ use turboani::{
 
 const TURBOANI_CITATIONS: &str = r#"
 For citing TurboANI, please see:
-    Zhao, J., McDonald, D., Patel, L., Wang, C., Gonzalez, A. and Knight, R., 2026. Homology-aware average nucleotide identity estimation at scale with TurboANI. bioRxiv, pp.2026-11.
+    Zhao, J., McDonald, D., Patel, L., Wang, C., Gonzalez, A. and Knight, R., 2026. Homology-aware average nucleotide identity estimation at scale with TurboANI. bioRxiv, pp.2026-11. doi: https://doi.org/10.64898/2026.11.05.764740
 "#;
 
 fn main() -> Result<()> {
