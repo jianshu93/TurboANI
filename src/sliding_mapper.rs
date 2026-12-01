@@ -60,11 +60,23 @@ impl L2Scratch {
 
 const QUERY_TOKEN: u32 = 1 << 31;
 const TOKEN_INDEX_MASK: u32 = QUERY_TOKEN - 1;
+const GROUP_INDEX_BITS: u32 = 16;
+const GROUP_INDEX_MASK: u32 = (1 << GROUP_INDEX_BITS) - 1;
 
 #[derive(Debug, Clone, Copy)]
 struct RankIndexedMinimizer {
     wpos: Offset,
     token: u32,
+}
+
+#[inline]
+fn group_index(token: u32) -> usize {
+    (token & GROUP_INDEX_MASK) as usize
+}
+
+#[inline]
+fn group_gap(token: u32) -> usize {
+    (token >> GROUP_INDEX_BITS) as usize
 }
 
 /// Exact bottom-s maintenance after partitioning reference-only hashes into
@@ -102,19 +114,47 @@ impl QueryRankSlideMapper {
         self.shared
     }
 
+    fn initialize_refs<I>(&mut self, query_len: usize, group_len: usize, tokens: I)
+    where
+        I: IntoIterator<Item = u32>,
+    {
+        self.reset(query_len, group_len);
+
+        // Build multiplicities first, then derive the initial bottom-s boundary
+        // once instead of moving it after every initial-window insertion.
+        for token in tokens {
+            if token & QUERY_TOKEN != 0 {
+                let query_idx = (token & TOKEN_INDEX_MASK) as usize;
+                self.query_ref_count[query_idx] += 1;
+            } else {
+                let group_idx = group_index(token);
+                if self.group_ref_count[group_idx] == 0 {
+                    self.gap_count[group_gap(token)] += 1;
+                }
+                self.group_ref_count[group_idx] += 1;
+            }
+        }
+
+        let (included_queries, prefix_gap_count) = initial_boundary(&self.gap_count, query_len);
+        self.included_queries = included_queries;
+        self.prefix_gap_count = prefix_gap_count;
+        self.shared = self.query_ref_count[..included_queries]
+            .iter()
+            .filter(|&&count| count != 0)
+            .count();
+    }
+
     #[inline]
-    fn insert_ref(&mut self, token: u32, group_gaps: &[u32]) {
+    fn insert_ref(&mut self, token: u32, _group_gaps: &[u32]) {
         if token & QUERY_TOKEN != 0 {
             let query_idx = (token & TOKEN_INDEX_MASK) as usize;
             let count = &mut self.query_ref_count[query_idx];
-            if *count == 0 && query_idx < self.included_queries {
-                self.shared += 1;
-            }
+            self.shared += (*count == 0 && query_idx < self.included_queries) as usize;
             *count += 1;
             return;
         }
 
-        let group_idx = token as usize;
+        let group_idx = group_index(token);
         let count = &mut self.group_ref_count[group_idx];
         if *count != 0 {
             *count += 1;
@@ -122,11 +162,9 @@ impl QueryRankSlideMapper {
         }
         *count = 1;
 
-        let gap = group_gaps[group_idx] as usize;
+        let gap = group_gap(token);
         self.gap_count[gap] += 1;
-        if gap <= self.included_queries {
-            self.prefix_gap_count += 1;
-        }
+        self.prefix_gap_count += (gap <= self.included_queries) as usize;
 
         let p = self.included_queries;
         if p != 0 {
@@ -143,7 +181,7 @@ impl QueryRankSlideMapper {
     }
 
     #[inline]
-    fn delete_ref(&mut self, token: u32, group_gaps: &[u32]) {
+    fn delete_ref(&mut self, token: u32, _group_gaps: &[u32]) {
         if token & QUERY_TOKEN != 0 {
             let query_idx = (token & TOKEN_INDEX_MASK) as usize;
             let count = &mut self.query_ref_count[query_idx];
@@ -151,13 +189,11 @@ impl QueryRankSlideMapper {
                 return;
             }
             *count -= 1;
-            if *count == 0 && query_idx < self.included_queries {
-                self.shared -= 1;
-            }
+            self.shared -= (*count == 0 && query_idx < self.included_queries) as usize;
             return;
         }
 
-        let group_idx = token as usize;
+        let group_idx = group_index(token);
         let count = &mut self.group_ref_count[group_idx];
         if *count == 0 {
             return;
@@ -167,11 +203,9 @@ impl QueryRankSlideMapper {
             return;
         }
 
-        let gap = group_gaps[group_idx] as usize;
+        let gap = group_gap(token);
         self.gap_count[gap] -= 1;
-        if gap <= self.included_queries {
-            self.prefix_gap_count -= 1;
-        }
+        self.prefix_gap_count -= (gap <= self.included_queries) as usize;
 
         let p = self.included_queries;
         if p < self.query_ref_count.len() && p + self.prefix_gap_count < self.query_ref_count.len()
@@ -183,6 +217,62 @@ impl QueryRankSlideMapper {
             self.prefix_gap_count += self.gap_count[p + 1] as usize;
         }
     }
+
+    #[inline]
+    fn replace_ref(&mut self, outgoing: u32, incoming: u32, group_gaps: &[u32]) {
+        if outgoing == incoming {
+            return;
+        }
+
+        let outgoing_is_query = outgoing & QUERY_TOKEN != 0;
+        let incoming_is_query = incoming & QUERY_TOKEN != 0;
+
+        if outgoing_is_query && incoming_is_query {
+            let outgoing_idx = (outgoing & TOKEN_INDEX_MASK) as usize;
+            let incoming_idx = (incoming & TOKEN_INDEX_MASK) as usize;
+            debug_assert!(self.query_ref_count[outgoing_idx] != 0);
+
+            self.query_ref_count[outgoing_idx] -= 1;
+            if self.query_ref_count[outgoing_idx] == 0 && outgoing_idx < self.included_queries {
+                self.shared -= 1;
+            }
+            if self.query_ref_count[incoming_idx] == 0 && incoming_idx < self.included_queries {
+                self.shared += 1;
+            }
+            self.query_ref_count[incoming_idx] += 1;
+            return;
+        }
+
+        if !outgoing_is_query && !incoming_is_query {
+            let outgoing_idx = group_index(outgoing);
+            let incoming_idx = group_index(incoming);
+            let outgoing_deactivates = self.group_ref_count[outgoing_idx] == 1;
+            let incoming_activates = self.group_ref_count[incoming_idx] == 0;
+            if outgoing_deactivates
+                && incoming_activates
+                && group_gap(outgoing) == group_gap(incoming)
+            {
+                self.group_ref_count[outgoing_idx] = 0;
+                self.group_ref_count[incoming_idx] = 1;
+                return;
+            }
+        }
+
+        self.delete_ref(outgoing, group_gaps);
+        self.insert_ref(incoming, group_gaps);
+    }
+}
+
+#[inline]
+fn initial_boundary(gap_count: &[u32], sketch_size: usize) -> (usize, usize) {
+    let mut prefix = 0usize;
+    for (p, &count) in gap_count.iter().enumerate() {
+        prefix += count as usize;
+        if p + prefix >= sketch_size {
+            return (p, prefix);
+        }
+    }
+    unreachable!("gap_count includes the terminal query gap")
 }
 
 // Retained as the differential-test oracle for the query-ranked mapper.
@@ -583,13 +673,15 @@ impl L2Scratch {
         let mut slot = hash as usize & mask;
         loop {
             if self.local_stamps[slot] != self.local_epoch {
-                debug_assert!(self.group_gaps.len() < QUERY_TOKEN as usize);
                 let group = self.group_gaps.len() as u32;
+                debug_assert!(group <= GROUP_INDEX_MASK);
+                debug_assert!(gap < (1usize << (31 - GROUP_INDEX_BITS)));
+                let token = group | ((gap as u32) << GROUP_INDEX_BITS);
                 self.local_stamps[slot] = self.local_epoch;
                 self.local_keys[slot] = hash;
-                self.local_groups[slot] = group;
+                self.local_groups[slot] = token;
                 self.group_gaps.push(gap as u32);
-                return group;
+                return token;
             }
             if self.local_keys[slot] == hash {
                 return self.local_groups[slot];
@@ -902,10 +994,13 @@ fn do_l2_mapping_query_rank_exact(
         .min(local_minimizers.len());
     let mut sw_pos = local_minimizers[sw_beg].wpos;
 
-    slide_map.reset(query.unique_hashes.len(), group_gaps.len());
-    for minimizer in &local_minimizers[sw_beg..sw_end.min(local_minimizers.len())] {
-        slide_map.insert_ref(minimizer.token, group_gaps);
-    }
+    slide_map.initialize_refs(
+        query.unique_hashes.len(),
+        group_gaps.len(),
+        local_minimizers[sw_beg..sw_end.min(local_minimizers.len())]
+            .iter()
+            .map(|minimizer| minimizer.token),
+    );
     let mut prev_beg = sw_beg;
     let mut prev_end = sw_end;
 
@@ -914,10 +1009,17 @@ fn do_l2_mapping_query_rank_exact(
     let mut last_best_pos: Option<Offset> = None;
 
     while sw_end < last_end && sw_beg < local_minimizers.len() && sw_pos <= candidate.range_end {
-        if prev_beg != sw_beg {
+        let has_delete = prev_beg != sw_beg;
+        let has_insert = prev_end != sw_end;
+        if has_delete && has_insert {
+            slide_map.replace_ref(
+                local_minimizers[prev_beg].token,
+                local_minimizers[prev_end].token,
+                group_gaps,
+            );
+        } else if has_delete {
             slide_map.delete_ref(local_minimizers[prev_beg].token, group_gaps);
-        }
-        if prev_end != sw_end {
+        } else if has_insert {
             slide_map.insert_ref(local_minimizers[prev_end].token, group_gaps);
         }
 
@@ -1076,6 +1178,46 @@ mod query_rank_tests {
                     "query-rank score diverged after a multiset update"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bulk_initialization_matches_incremental_initialization() {
+        let mut random = 0x5a17_d00d_1234_9876u64;
+        for _ in 0..1_000 {
+            let query_len = 1 + next_random(&mut random) as usize % 320;
+            let group_len = next_random(&mut random) as usize % 640;
+            let group_gaps = (0..group_len)
+                .map(|_| (next_random(&mut random) as usize % (query_len + 1)) as u32)
+                .collect::<Vec<_>>();
+            let token_len = next_random(&mut random) as usize % 1_000;
+            let tokens = (0..token_len)
+                .map(|_| {
+                    let choose_query = group_len == 0 || next_random(&mut random) % 3 == 0;
+                    if choose_query {
+                        QUERY_TOKEN | (next_random(&mut random) as usize % query_len) as u32
+                    } else {
+                        let group = (next_random(&mut random) as usize % group_len) as u32;
+                        group | (group_gaps[group as usize] << GROUP_INDEX_BITS)
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            let mut incremental = QueryRankSlideMapper::default();
+            incremental.reset(query_len, group_len);
+            for &token in &tokens {
+                incremental.insert_ref(token, &group_gaps);
+            }
+
+            let mut bulk = QueryRankSlideMapper::default();
+            bulk.initialize_refs(query_len, group_len, tokens.iter().copied());
+
+            assert_eq!(bulk.query_ref_count, incremental.query_ref_count);
+            assert_eq!(bulk.group_ref_count, incremental.group_ref_count);
+            assert_eq!(bulk.gap_count, incremental.gap_count);
+            assert_eq!(bulk.included_queries, incremental.included_queries);
+            assert_eq!(bulk.prefix_gap_count, incremental.prefix_gap_count);
+            assert_eq!(bulk.shared, incremental.shared);
         }
     }
 
