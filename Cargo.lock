@@ -1007,9 +1007,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rammap-core"
-version = "1.1.2"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2b783ef5b5aeafe02836a83e3ace08a772e86d35f66bc3beae541897bc5aee2"
+checksum = "326d41e2e0d38a78352e571ae402cc2ba6bdb8752a1d60b9af2c89e63847dde9"
 dependencies = [
  "anyhow",
  "bincode",
