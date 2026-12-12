@@ -187,11 +187,17 @@ FastANI compatibility mode is a separate binary that implements the original Fas
 - `--fragLen 3000`
 - `-k 16`
 - `--minIdentity 80`
+- `--slow` for the sensitive `--minIdentity 78.5` preset.
+- `--fast` for the `--minIdentity 82.5` preset.
+- `--ultrafast` for the `--minIdentity 87.5` preset.
 - `--minFraction 0.2`
 - `--tabSeed 42`
 - `--windowSize N` to override p-value-derived minimizer window.
 - `--ignoreTopPercent P` to ignore the most frequent minimizers during L1 lookup.
 - `--visualize pair.pdf` to write a single-pair PDF map/identity plot.
+
+The three presets are mutually exclusive and cannot be combined with an explicit
+`--minIdentity` value.
 
 Timing is collected internally and emitted only in debug mode. For a concise timing/counter summary, run with `RUST_LOG=debug`.
 

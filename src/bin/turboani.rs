@@ -15,6 +15,10 @@ For citing TurboANI, please see:
     Zhao, J., McDonald, D., Patel, L., Wang, C., Gonzalez, A. and Knight, R., 2026. Homology-aware average nucleotide identity estimation at scale with TurboANI. bioRxiv, pp.2026-11. doi: https://doi.org/10.64898/2026.11.05.764740
 "#;
 
+const SLOW_MIN_IDENTITY: f64 = 78.5;
+const FAST_MIN_IDENTITY: f64 = 82.5;
+const ULTRAFAST_MIN_IDENTITY: f64 = 87.5;
+
 fn main() -> Result<()> {
     println!("\n ************** initializing logger *****************\n");
     env_logger::Builder::from_default_env().init();
@@ -103,6 +107,32 @@ fn main() -> Result<()> {
                 .value_name("MIN_IDENTITY")
                 .default_value("80")
                 .value_parser(clap::value_parser!(f64)),
+        )
+        .arg(
+            Arg::new("slow")
+                .long("slow")
+                .help("Use the sensitive preset (--minIdentity 78.5)")
+                .conflicts_with("min-identity")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("fast")
+                .long("fast")
+                .help("Use the fast preset (--minIdentity 82.5)")
+                .conflicts_with("min-identity")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("ultrafast")
+                .long("ultrafast")
+                .help("Use the ultrafast preset (--minIdentity 87.5)")
+                .conflicts_with("min-identity")
+                .action(ArgAction::SetTrue),
+        )
+        .group(
+            ArgGroup::new("identity-preset")
+                .args(["slow", "fast", "ultrafast"])
+                .multiple(false),
         )
         .arg(
             Arg::new("min-fraction")
@@ -267,7 +297,12 @@ fn main() -> Result<()> {
     let output_path = m.get_one::<PathBuf>("output").unwrap();
     let kmer_size = *m.get_one::<usize>("kmer-size").unwrap();
     let fragment_len = *m.get_one::<usize>("fragment-len").unwrap();
-    let min_identity = *m.get_one::<f64>("min-identity").unwrap();
+    let min_identity = resolve_min_identity(
+        *m.get_one::<f64>("min-identity").unwrap(),
+        m.get_flag("slow"),
+        m.get_flag("fast"),
+        m.get_flag("ultrafast"),
+    );
     let min_fraction = *m.get_one::<f64>("min-fraction").unwrap();
     let p_value = *m.get_one::<f64>("p-value").unwrap();
     let reference_size = *m.get_one::<u64>("reference-size").unwrap();
@@ -384,6 +419,7 @@ fn main() -> Result<()> {
         show_progress,
     };
 
+    info!("using minimum identity {}%", config.min_identity);
     info!(
         "using distance model {} ({})",
         config.distance_model.code(),
@@ -468,6 +504,20 @@ fn input_paths(single: Option<PathBuf>, list: Option<PathBuf>) -> Result<Vec<Pat
     }
 }
 
+fn resolve_min_identity(configured: f64, slow: bool, fast: bool, ultrafast: bool) -> f64 {
+    debug_assert!((slow as u8 + fast as u8 + ultrafast as u8) <= 1);
+
+    if slow {
+        SLOW_MIN_IDENTITY
+    } else if fast {
+        FAST_MIN_IDENTITY
+    } else if ultrafast {
+        ULTRAFAST_MIN_IDENTITY
+    } else {
+        configured
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SingleListSource {
     Query,
@@ -537,5 +587,14 @@ mod tests {
         let query = PathBuf::from("query.fa");
         let error = resolve_single_list_source(Some(&query), None, None, None).unwrap_err();
         assert!(error.to_string().contains("requires -r/--ref or --rl"));
+    }
+
+    #[test]
+    fn identity_presets_resolve_to_documented_values() {
+        assert_eq!(resolve_min_identity(80.0, false, false, false), 80.0);
+        assert_eq!(resolve_min_identity(80.0, true, false, false), 78.5);
+        assert_eq!(resolve_min_identity(80.0, false, true, false), 82.5);
+        assert_eq!(resolve_min_identity(80.0, false, false, true), 87.5);
+        assert_eq!(resolve_min_identity(91.0, false, false, false), 91.0);
     }
 }
