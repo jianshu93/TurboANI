@@ -48,8 +48,7 @@ Alternative evolutionary models can be used, e.g., binomial model.
 
 The animate below describes how it works.
 
-<p align="center">
-  <img src="<p align="center"> 
+<p align="center"> 
   <img src="TurboANI_animate.gif" width="800" alt="TurboANI demonstration">
 </p>
 
