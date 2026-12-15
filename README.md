@@ -17,13 +17,18 @@ TurboANI is a super fast, homology-aware Average Nucleotide Identity (or ANI) es
 
 ***It will replace FastANI as the new community standard for ANI estimation.***
 
+<p align="center">
+  <img src="TurboANI_animate.gif" width="800" alt="TurboANI demonstration">
+</p>
+
+See detailed animate [here](https://jianshu93.github.io/site-assets/turboani_search.html)
+
 The main algorithm flow:
 
 1. Build a reference minimizer lookup. Intial reference window identification with inverted index.
 2. L1: Cluster query-fragment minimizer seed hits into candidate reference intervals (via diagnoal clustering), followed by minimap2 chaining or the much slower optimal ChainX (co-linear chaining).
 3. L2: slide query-length windows over each L1 window interval and score them via a sliding bottom-s MinHash sketch algorithm.
 4. Keep best-hit and reference-bin reciprocal filters before averaging ANI.
-
 
 Key ideas:
 - `simd-minimizers` for canonical minimizer positions and super-k-mer window coordinates. Note that the super-k-mer windows and corresponding minimizer positions were retained. 
@@ -45,16 +50,6 @@ The final Mash distance and confidence-bound calculation is cached exactly by `(
 The split mode allows query mapping to a small subset of references to reduce RAM. 
 
 Alternative evolutionary models can be used, e.g., binomial model.
-
-The animate below describes how it works.
-
-<p align="center"> 
-  <img src="TurboANI_animate.gif" width="800" alt="TurboANI demonstration">
-</p>
-
-See detailed animate [here](https://jianshu93.github.io/site-assets/turboani_search.html)
-
-
 
 ## Quick install and usage 
 On Linux or MacOS (CPU) via bioconda
