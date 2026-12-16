@@ -63,8 +63,14 @@ wget https://github.com/jianshu93/TurboANI/releases/download/v0.1.8/strep_60_gen
 tar -xzvf strep_60_genomes.tar.gz
 cd strep_60_genomes
 find . -name "*.fna.gz" | sort > genomes.txt
-### one list automatically computes the off-diagonal upper triangle
+### Ultrafast mode (accurate for > 92% ANI): one list automatically computes the off-diagonal upper triangle
+turboani --ql genomes.txt -o turboani.tsv --ultrafast
+
+### default mode: accurate for ANIs from 70% to 100%, but slower
 turboani --ql genomes.txt -o turboani.tsv
+
+### fast mode: accurate for > 85% ANI
+turboani --ql genomes.txt -o turboani.tsv --fast
 ```
 
 Testing accuracy with truth:
