@@ -55,6 +55,11 @@ Alternative evolutionary models can be used, e.g., binomial model.
 On Linux or MacOS (CPU) via bioconda
 ```bash
 conda install -c bioconda -c conda-forge turboani
+
+### install the most recent version
+conda install -c bioconda -c conda-forge turboani=0.1.11
+
+
 ```
 This is how you can run all-versus-all ANI for a list of genomes (`.gz` supported, one per line):
 ```bash
