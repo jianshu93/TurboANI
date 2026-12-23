@@ -99,9 +99,9 @@ fastANI --ql queries.txt --rl references.txt -o fastani.tsv -t 64
 ### Alignment-based ANI (ANIb)
 
 `anib` is a separate binary built from this repository, alongside `turboani`
-and `fastani`. It uses LOSAT in-process with the traditional BLASTN task
+and `fastani`. It uses LOSAT (blast+ alternative Rust) in-process with the traditional BLASTN task
 (`blastn -task blastn`), never MegaBLAST. No external BLAST installation is
-required. It uses the [ANIb implementation](https://github.com/jianshu93/ANIb)
+required. It uses the [Goris et.al., 2007](https://www.microbiologyresearch.org/content/journal/ijsem/10.1099/ijs.0.64483-0) idea
 with 1,000 bp overlapping fragments, 200 bp steps, and reciprocal best hits.
 
 ```bash
