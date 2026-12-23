@@ -96,6 +96,31 @@ fastANI --ql queries.txt --rl references.txt -o fastani.tsv -t 64
 
 ```
 
+### Alignment-based ANI (ANIb)
+
+`anib` is a separate binary built from this repository, alongside `turboani`
+and `fastani`. It uses LOSAT in-process with the traditional BLASTN task
+(`blastn -task blastn`), never MegaBLAST. No external BLAST installation is
+required. It uses the [ANIb implementation](https://github.com/jianshu93/ANIb)
+with 1,000 bp overlapping fragments, 200 bp steps, and reciprocal best hits.
+
+```bash
+cargo build --release --bin anib
+./target/release/anib -q query.fna.gz -r reference.fna.gz -o pair.tsv -t 12
+./target/release/anib --ql queries.txt --rl references.txt -o anib.tsv -t 12
+./target/release/anib --rl genomes.txt -o triangle.tsv -t 12
+```
+
+With one list, ANIb computes the off-diagonal upper triangle. With two
+lists it computes the full rectangular comparison unless `--triangle` is
+requested for identical, identically ordered lists. Pairs with fewer than
+50 reciprocal hits are omitted by default. The tab-separated output has no
+header and contains query, reference, ANI (%), standard deviation (percentage
+points), reciprocal hit count, and the smaller of the two fragment counts.
+
+Build with `--features visual` to enable single-pair `--visualize pair.pdf`.
+Use `anib --help` for fragment, alignment, and reporting options.
+
 
 
 ## Accuracy

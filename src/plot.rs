@@ -61,12 +61,58 @@ pub fn write_pair_visualization_pdf(
         &output_paths,
         query_path,
         ref_path,
-        &query,
-        &reference,
+        query.genome_len,
+        reference.genomes[0].length,
         &results,
         &points,
     )?;
     Ok(results)
+}
+
+/// Plot the reciprocal alignments from an ANIb comparison.
+pub fn write_anib_visualization_pdf(
+    result: &crate::anib::AniResult,
+    output_path: impl AsRef<Path>,
+) -> Result<()> {
+    let output_path = output_path.as_ref();
+    let paths = visualization_output_paths(output_path);
+    let mut points = result
+        .mappings
+        .iter()
+        .map(|mapping| VisualizationPoint {
+            query_start: mapping.query_start as f64,
+            query_end: mapping.query_end as f64,
+            ref_start: mapping.reference_start as f64,
+            ref_end: mapping.reference_end as f64,
+            identity: mapping.identity,
+        })
+        .collect::<Vec<_>>();
+    points.sort_by(|a, b| {
+        cmp_f64(a.query_start, b.query_start).then_with(|| cmp_f64(a.ref_start, b.ref_start))
+    });
+
+    ensure_parent_dir(&paths.map_data)?;
+    crate::anib::write_mapping_data(&paths.map_data, result)?;
+    crate::anib::write_blast_tabular(
+        visualization_sidecar_path(output_path, "blast", "tsv"),
+        result,
+    )?;
+    let summary = AniResult {
+        query: result.query.clone(),
+        reference: result.reference.clone(),
+        ani: result.ani,
+        mapped_fragments: result.reciprocal_fragments,
+        total_query_fragments: result.query_fragment_count,
+    };
+    draw_pair_visualization_pdf(
+        &paths,
+        &result.query,
+        &result.reference,
+        result.query_genome_length,
+        result.reference_genome_length,
+        std::slice::from_ref(&summary),
+        &points,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -292,13 +338,13 @@ fn draw_pair_visualization_pdf(
     paths: &VisualizationOutputPaths,
     query_path: &Path,
     ref_path: &Path,
-    query: &QueryFileData,
-    reference: &ReferenceIndex,
+    query_len: usize,
+    reference_len: usize,
     results: &[AniResult],
     points: &[VisualizationPoint],
 ) -> Result<()> {
-    let query_mbp = (query.genome_len as f64 / 1_000_000.0).max(0.001);
-    let ref_mbp = (reference.genomes[0].length as f64 / 1_000_000.0).max(0.001);
+    let query_mbp = (query_len as f64 / 1_000_000.0).max(0.001);
+    let ref_mbp = (reference_len as f64 / 1_000_000.0).max(0.001);
     let ani_label = ani_label(results);
 
     let combined_svg = render_combined_visualization_svg(
