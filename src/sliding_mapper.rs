@@ -161,8 +161,11 @@ impl QueryRankSlideMapper {
             return;
         }
         *count = 1;
+        self.insert_gap(group_gap(token));
+    }
 
-        let gap = group_gap(token);
+    #[inline]
+    fn insert_gap(&mut self, gap: usize) {
         self.gap_count[gap] += 1;
         self.prefix_gap_count += (gap <= self.included_queries) as usize;
 
@@ -202,8 +205,11 @@ impl QueryRankSlideMapper {
         if *count != 0 {
             return;
         }
+        self.delete_gap(group_gap(token));
+    }
 
-        let gap = group_gap(token);
+    #[inline]
+    fn delete_gap(&mut self, gap: usize) {
         self.gap_count[gap] -= 1;
         self.prefix_gap_count -= (gap <= self.included_queries) as usize;
 
@@ -215,6 +221,55 @@ impl QueryRankSlideMapper {
             }
             self.included_queries = p + 1;
             self.prefix_gap_count += self.gap_count[p + 1] as usize;
+        }
+    }
+
+    fn initialize_linked_refs(
+        &mut self,
+        query_len: usize,
+        tokens: &[RankIndexedMinimizer],
+        links: &[[u16; 2]],
+    ) {
+        self.reset(query_len, 0);
+        for (i, minimizer) in tokens.iter().enumerate() {
+            if links[i][0] as usize <= i {
+                continue;
+            }
+            let token = minimizer.token;
+            if token & QUERY_TOKEN != 0 {
+                self.query_ref_count[(token & TOKEN_INDEX_MASK) as usize] = 1;
+            } else {
+                self.gap_count[token as usize] += 1;
+            }
+        }
+        (self.included_queries, self.prefix_gap_count) = initial_boundary(&self.gap_count, query_len);
+        self.shared = self.query_ref_count[..self.included_queries]
+            .iter()
+            .map(|&count| count as usize)
+            .sum();
+    }
+
+    #[inline]
+    fn linked_insert(&mut self, token: u32) {
+        if token & QUERY_TOKEN != 0 {
+            let q = (token & TOKEN_INDEX_MASK) as usize;
+            debug_assert_eq!(self.query_ref_count[q], 0);
+            self.query_ref_count[q] = 1;
+            self.shared += (q < self.included_queries) as usize;
+        } else {
+            self.insert_gap(token as usize);
+        }
+    }
+
+    #[inline]
+    fn linked_delete(&mut self, token: u32) {
+        if token & QUERY_TOKEN != 0 {
+            let q = (token & TOKEN_INDEX_MASK) as usize;
+            debug_assert_eq!(self.query_ref_count[q], 1);
+            self.query_ref_count[q] = 0;
+            self.shared -= (q < self.included_queries) as usize;
+        } else {
+            self.delete_gap(token as usize);
         }
     }
 
@@ -737,7 +792,15 @@ pub(crate) fn do_l2_mapping(
     if config.minimizer_mode == MinimizerMode::ScalarMinmer {
         return do_l2_mapping_minmer_intervals(query, candidate, reference, config, scratch);
     }
-    do_l2_mapping_query_rank_exact(query, candidate, reference, config, window_size, scratch)
+    if reference.occurrence_links.is_empty() {
+        do_l2_mapping_query_rank_exact::<false>(
+            query, candidate, reference, config, window_size, scratch,
+        )
+    } else {
+        do_l2_mapping_query_rank_exact::<true>(
+            query, candidate, reference, config, window_size, scratch,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -927,7 +990,7 @@ fn update_minmer_best(
     }
 }
 
-fn do_l2_mapping_query_rank_exact(
+fn do_l2_mapping_query_rank_exact<const LINKS: bool>(
     query: &QuerySketch,
     candidate: L1Candidate,
     reference: &ReferenceIndex,
@@ -971,18 +1034,39 @@ fn do_l2_mapping_query_rank_exact(
         return Ok((None, stats));
     }
 
-    scratch.build_rank_indexed(
-        &query.unique_hashes,
-        &query.hash_prefix,
-        &reference.minimizers[sw_beg_abs..coord_end_abs],
-    );
+    let universe = &reference.minimizers[sw_beg_abs..coord_end_abs];
+    let mut links = &[][..];
+    if LINKS {
+        if universe.len() > u16::MAX as usize {
+            return do_l2_mapping_query_rank_exact::<false>(
+                query, candidate, reference, config, window_size, scratch,
+            );
+        }
+        links = &reference.occurrence_links[sw_beg_abs..coord_end_abs];
+        scratch.rank_indexed.clear();
+        scratch.rank_indexed.reserve(universe.len());
+        let mut unique_reference_only = 0;
+        for (i, minimizer) in universe.iter().enumerate() {
+            let (rank, shared) = L2Scratch::query_rank(
+                &query.unique_hashes, &query.hash_prefix, minimizer.hash,
+            );
+            unique_reference_only += (!shared && links[i][0] as usize > i) as usize;
+            scratch.rank_indexed.push(RankIndexedMinimizer {
+                wpos: minimizer.wpos,
+                token: if shared { QUERY_TOKEN | rank as u32 } else { rank as u32 },
+            });
+        }
+        stats.coord_count = query.unique_hashes.len() + unique_reference_only;
+    } else {
+        scratch.build_rank_indexed(&query.unique_hashes, &query.hash_prefix, universe);
+        stats.coord_count = query.unique_hashes.len() + scratch.group_gaps.len();
+    }
     let L2Scratch {
         rank_indexed: local_minimizers,
         group_gaps,
         rank_mapper: slide_map,
         ..
     } = scratch;
-    stats.coord_count = query.unique_hashes.len() + group_gaps.len();
     stats.reference_minimizers = local_minimizers.len();
 
     let mut sw_beg = 0usize;
@@ -994,13 +1078,19 @@ fn do_l2_mapping_query_rank_exact(
         .min(local_minimizers.len());
     let mut sw_pos = local_minimizers[sw_beg].wpos;
 
-    slide_map.initialize_refs(
-        query.unique_hashes.len(),
-        group_gaps.len(),
-        local_minimizers[sw_beg..sw_end.min(local_minimizers.len())]
-            .iter()
-            .map(|minimizer| minimizer.token),
-    );
+    if LINKS {
+        slide_map.initialize_linked_refs(
+            query.unique_hashes.len(),
+            &local_minimizers[..sw_end],
+            links,
+        );
+    } else {
+        slide_map.initialize_refs(
+            query.unique_hashes.len(),
+            group_gaps.len(),
+            local_minimizers[sw_beg..sw_end].iter().map(|minimizer| minimizer.token),
+        );
+    }
     let mut prev_beg = sw_beg;
     let mut prev_end = sw_end;
 
@@ -1011,7 +1101,24 @@ fn do_l2_mapping_query_rank_exact(
     while sw_end < last_end && sw_beg < local_minimizers.len() && sw_pos <= candidate.range_end {
         let has_delete = prev_beg != sw_beg;
         let has_insert = prev_end != sw_end;
-        if has_delete && has_insert {
+        if LINKS {
+            // Test the outgoing token against the old right edge, then the
+            // incoming token against the new left edge (after any departure).
+            let loses = has_delete && links[prev_beg][1] as usize >= prev_end - prev_beg;
+            let gains = has_insert && links[prev_end][0] as usize > prev_end - sw_beg;
+            // Equal reference-only tokens represent the same rank gap.
+            if !(loses
+                && gains
+                && local_minimizers[prev_beg].token == local_minimizers[prev_end].token)
+            {
+                if loses {
+                    slide_map.linked_delete(local_minimizers[prev_beg].token);
+                }
+                if gains {
+                    slide_map.linked_insert(local_minimizers[prev_end].token);
+                }
+            }
+        } else if has_delete && has_insert {
             slide_map.replace_ref(
                 local_minimizers[prev_beg].token,
                 local_minimizers[prev_end].token,

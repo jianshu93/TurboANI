@@ -236,6 +236,12 @@ fn main() -> Result<()> {
                 .action(ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("no-occurrence-link")
+                .long("no-occurrence-link")
+                .help("Disable L2 reference occurrence links to reduce memory use; use the exact rank-gap mapper")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
             Arg::new("model")
                 .long("model")
                 .help("Distance model: 0=Poisson Mash equation, 1=binomial Mash equation")
@@ -410,6 +416,7 @@ fn main() -> Result<()> {
         tabulation_mode,
         distance_model,
         minimizer_mode: MinimizerMode::Simd,
+        use_occurrence_links: !m.get_flag("no-occurrence-link"),
         chain: chainx,
         diag_cluster_bin,
         diag_cluster_band,

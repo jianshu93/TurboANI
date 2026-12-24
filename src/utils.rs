@@ -54,6 +54,7 @@ pub struct AniConfig {
     pub tabulation_mode: TabulationMode,
     pub distance_model: DistanceModel,
     pub minimizer_mode: MinimizerMode,
+    pub use_occurrence_links: bool,
     pub chain: bool,
     pub diag_cluster_bin: usize,
     pub diag_cluster_band: usize,
@@ -78,6 +79,7 @@ impl Default for AniConfig {
             tabulation_mode: TabulationMode::Twisted,
             distance_model: DistanceModel::Poisson,
             minimizer_mode: MinimizerMode::Simd,
+            use_occurrence_links: true,
             chain: false,
             diag_cluster_bin: 1000,
             diag_cluster_band: 500,
@@ -403,6 +405,8 @@ pub(crate) struct ReferenceIndex {
     pub(crate) genomes: Vec<GenomeInfo>,
     pub(crate) contigs: Vec<ContigInfo>,
     pub(crate) minimizers: Vec<Minimizer>,
+    // Per-minimizer distances to the previous and next occurrence of its hash.
+    pub(crate) occurrence_links: Vec<[u16; 2]>,
     pub(crate) contig_ranges: Vec<std::ops::Range<usize>>,
     pub(crate) lookup: CompactLookupIndex,
     pub(crate) minmer_intervals: Vec<MinmerInterval>,
@@ -1407,6 +1411,16 @@ impl ReferenceIndex {
             minmer_start = end;
         }
         let sort_wall_ns = sort_hash_wall_ns + sort_position_start.elapsed().as_nanos();
+        let occurrence_links =
+            if config.use_occurrence_links && config.minimizer_mode == MinimizerMode::Simd {
+                let per_contig = contig_ranges
+                    .par_iter()
+                    .map(|range| build_occurrence_links(&minimizers[range.clone()]))
+                    .collect::<Vec<_>>();
+                per_contig.into_iter().flatten().collect()
+            } else {
+                Vec::new()
+            };
 
         let timing = ReferenceTiming {
             total_wall_ns: total_start.elapsed().as_nanos(),
@@ -1433,6 +1447,7 @@ impl ReferenceIndex {
                 genomes,
                 contigs,
                 minimizers,
+                occurrence_links,
                 contig_ranges,
                 lookup,
                 minmer_intervals,
@@ -1470,6 +1485,20 @@ impl ReferenceIndex {
             .partition_point(|contig| contig.genome_id < genomes.end);
         start..end
     }
+}
+
+fn build_occurrence_links(minimizers: &[Minimizer]) -> Vec<[u16; 2]> {
+    let mut last = HashMap::with_capacity(minimizers.len());
+    let mut links = vec![[u16::MAX; 2]; minimizers.len()];
+    for (i, minimizer) in minimizers.iter().enumerate() {
+        if let Some(prev) = last.insert(minimizer.hash, i) {
+            // The linked mapper only uses these distances for slices of at most u16::MAX entries.
+            let distance = (i - prev).min(u16::MAX as usize) as u16;
+            links[i][0] = distance;
+            links[prev][1] = distance;
+        }
+    }
+    links
 }
 
 fn read_reference_genome(
@@ -2115,6 +2144,34 @@ mod tests {
         assert_eq!(mapper.shared(), 0);
     }
 
+    fn l2_test_reference(minimizers: Vec<Minimizer>) -> ReferenceIndex {
+        let len = minimizers.last().map_or(0, |last| last.wpos + 1);
+        let count = minimizers.len();
+        ReferenceIndex {
+            genomes: vec![GenomeInfo {
+                path: PathBuf::from("ref.fa"),
+                length: len,
+            }],
+            contigs: vec![ContigInfo {
+                name: "ref".to_string(),
+                len,
+                genome_id: 0,
+            }],
+            minimizers,
+            occurrence_links: Vec::new(),
+            contig_ranges: vec![0..count],
+            lookup: CompactLookupIndex {
+                ranges: Vec::new(),
+                hits: Vec::new(),
+                range_slots: Vec::new(),
+            },
+            minmer_intervals: Vec::new(),
+            contig_minmer_ranges: vec![0..0],
+            minmer_lookup: None,
+            freq_threshold: usize::MAX,
+        }
+    }
+
     #[test]
     fn l2_does_not_score_window_after_exclusive_end() -> Result<()> {
         let query = QuerySketch {
@@ -2125,44 +2182,23 @@ mod tests {
             unique_seeds: Vec::new(),
             distance_table: Arc::from(build_distance_table(3, 1, DistanceModel::Poisson)),
         };
-        let reference = ReferenceIndex {
-            genomes: vec![GenomeInfo {
-                path: PathBuf::from("ref.fa"),
-                length: 100,
-            }],
-            contigs: vec![ContigInfo {
-                name: "ref".to_string(),
-                len: 100,
-                genome_id: 0,
-            }],
-            minimizers: vec![
-                Minimizer {
-                    hash: 10,
-                    seq_id: 0,
-                    wpos: 0,
-                },
-                Minimizer {
-                    hash: 20,
-                    seq_id: 0,
-                    wpos: 5,
-                },
-                Minimizer {
-                    hash: 30,
-                    seq_id: 0,
-                    wpos: 11,
-                },
-            ],
-            contig_ranges: vec![0..3],
-            lookup: CompactLookupIndex {
-                ranges: Vec::new(),
-                hits: Vec::new(),
-                range_slots: Vec::new(),
+        let reference = l2_test_reference(vec![
+            Minimizer {
+                hash: 10,
+                seq_id: 0,
+                wpos: 0,
             },
-            minmer_intervals: Vec::new(),
-            contig_minmer_ranges: vec![0..0],
-            minmer_lookup: None,
-            freq_threshold: usize::MAX,
-        };
+            Minimizer {
+                hash: 20,
+                seq_id: 0,
+                wpos: 5,
+            },
+            Minimizer {
+                hash: 30,
+                seq_id: 0,
+                wpos: 11,
+            },
+        ]);
         let config = AniConfig {
             kmer_size: 1,
             fragment_len: 10,
@@ -2187,6 +2223,60 @@ mod tests {
 
         assert_eq!(stats.windows, 0);
         assert!(mapping.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn l2_occurrence_links_match_group_counts_with_repeated_hashes() -> Result<()> {
+        let hashes = vec![1, 4, 8, 10, 12, 15, 18];
+        let mut query = QuerySketch {
+            fragment_id: 0,
+            len: 0,
+            hash_prefix: build_hash_prefix(&hashes),
+            distance_table: Arc::from(build_distance_table(hashes.len(), 1, DistanceModel::Poisson)),
+            unique_hashes: hashes,
+            unique_seeds: Vec::new(),
+        };
+        let config = AniConfig {
+            kmer_size: 1,
+            min_identity: 0.0,
+            ..AniConfig::default()
+        };
+        let mut state = 31u64;
+        let mut scratch = L2Scratch::new();
+        for pass in 0..128 {
+            let mut pos = 0;
+            let minimizers = (0..96)
+                .map(|_| {
+                    state = splitmix64(state);
+                    pos += 1 + (state % 4) as usize;
+                    Minimizer {
+                        hash: (state >> 8) % 20,
+                        seq_id: 0,
+                        wpos: pos,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let links = build_occurrence_links(&minimizers);
+            let mut reference = l2_test_reference(minimizers);
+            query.len = 7 + pass % 30;
+            let candidate = crate::candidate_window::L1Candidate {
+                seq_id: 0,
+                range_start: pass,
+                range_end: pass + 70,
+            };
+            let (expected, old_stats) =
+                do_l2_mapping(&query, candidate, &reference, &config, 1, &mut scratch)?;
+            reference.occurrence_links = links;
+            let (actual, new_stats) =
+                do_l2_mapping(&query, candidate, &reference, &config, 1, &mut scratch)?;
+            let key = |m: MappingResult| {
+                (m.ref_start, m.ref_end, m.conserved_sketches, m.identity.to_bits())
+            };
+            assert_eq!(expected.map(key), actual.map(key), "case {pass}");
+            assert_eq!(old_stats.windows, new_stats.windows);
+            assert_eq!(old_stats.coord_count, new_stats.coord_count);
+        }
         Ok(())
     }
 

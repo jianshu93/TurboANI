@@ -27,7 +27,7 @@ The main algorithm flow:
 
 1. Build a reference minimizer lookup. Intial reference window identification with inverted index.
 2. L1: Cluster query-fragment minimizer seed hits into candidate reference intervals (via diagnoal clustering), followed by minimap2 chaining or the much slower optimal ChainX (co-linear chaining).
-3. L2: slide query-length windows over each L1 window interval and score them via a sliding bottom-s MinHash sketch algorithm.
+3. L2: slide query-length windows over each L1 window interval and score them via a occurrence-linked rank-gap sliding bottom-\(s\) MinHash.
 4. Keep best-hit and reference-bin reciprocal filters before averaging ANI.
 
 Key ideas:
@@ -35,7 +35,7 @@ Key ideas:
 - `tab-hash::Tab64Twisted` for deterministic 64-bit tabulation-hashed minimizer. This step is a rehash to obtain true pseudo-randomness via twisted/simple tabulation hashing. 
 - Compact inverted minimizer index. It avoids HashMap's pointer-chasing and per-key vector overhead by flattening everything into two arrays with open-addressed slot lookup.
 - A MUMmer-style diagonal clustering followed by minimap2-style fast chaining for L1 candidate window screening.
-- A cache-friendly exact L2 bottom-s MinHash slide mapper using query-ranked gap counts.
+- A cache-friendly exact L2 bottom-s MinHash slide mapper using occurrence-linked query-ranked gap counts.
 - Reuses precomputed distance tables so that the post-L2 distance calculation becomes a direct table lookup instead of repeated confidence-bound and Mash-distance calculations.
 - Efficient Rayon parallelism: work-stealing parallel iterators at multiple levels, including reference-genome indexing, query-genome mapping, and per-fragment L1/L2 mapping. The shared reference index is immutable, while fragment-level minimizers, candidate windows, L2 sliding state, mappings, and counters are worker-local, avoiding lock contention in the dominant mapping stages. This design gives fine-grained load balancing for highly uneven genome-pair workloads.
 
@@ -44,6 +44,8 @@ Key ideas:
 L2 scoring uses a new mashmap-like incremental bottom-sketch slide mapper: a query fragment's unique minimizers seed the bottom-s union, and each candidate reference super-window is updated as the window slides. The active implementation partitions reference-only hashes into the gaps between sorted query hashes. It maintains the number of active distinct hashes in each gap and the query prefix included in bottom-s, so each insert/delete updates the exact shared-hash score in constant time without rebuilding an ordered union or searching for a pivot.
 
 The final Mash distance and confidence-bound calculation is cached exactly by `(sketch_size, best_shared)`, so each L2 candidate performs a table lookup rather than recomputing the same binomial-bound math.
+
+By default, L2 precomputes links to the previous and next occurrence of each reference minimizer hash. These links identify when a hash enters or leaves the distinct set without a per-candidate hash table. Use `--no-occurrence-link` to save memory and use the previous exact rank-gap mapper. Both paths use the same scoring and tie-breaking rules; candidates too large for the compact links automatically use the previous mapper.
 
 `simd-minimizers` uses ntHash internally with SIMD to choose minimizer positions. The turboani binary takes the returned canonical minimizer k-mer value and applies `Tab64Twisted` tabulation hashing once. That minimizer is reused for L1 lookup and exact L2 bottom-sketch comparison. The tabulation table is deterministic by default and controlled by `--tabSeed`.
 
@@ -277,10 +279,10 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ```bash
 ## On Linux
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo install turboani
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo install turboani --features visual
 
 ## MacOS
-RUSTFLAGS="-C target-cpu=native" cargo install turboani
+RUSTFLAGS="-C target-cpu=native" cargo install turboani --features visual
 
 ```
 
@@ -291,7 +293,7 @@ RUSTFLAGS="-C target-cpu=native" cargo install turboani
 rustup install nightly
 rustup default nightly
 git clone https://github.com/jianshu93/TurboANI
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --features visual
 ./target/release/turboani -h
 ```
 
@@ -302,7 +304,7 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 rustup install nightly
 rustup default nightly
 git clone https://github.com/jianshu93/TurboANI
-RUSTFLAGS="-C target-cpu=native" cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features visual
 ./target/release/turboani -h
 ```
 ## Application notes
