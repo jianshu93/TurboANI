@@ -15,7 +15,8 @@ For citing TurboANI, please see:
     Zhao, J., McDonald, D., Patel, L., Wang, C., Gonzalez, A. and Knight, R., 2026. Homology-aware average nucleotide identity estimation at scale with TurboANI. bioRxiv, pp.2026-11. doi: https://doi.org/10.64898/2026.11.05.764740
 "#;
 
-const SLOW_MIN_IDENTITY: f64 = 78.5;
+const ULTRA_SENSITIVE_MIN_IDENTITY: f64 = 75.0;
+const SENSITIVE_MIN_IDENTITY: f64 = 78.5;
 const FAST_MIN_IDENTITY: f64 = 82.5;
 const ULTRAFAST_MIN_IDENTITY: f64 = 87.5;
 
@@ -109,8 +110,15 @@ fn main() -> Result<()> {
                 .value_parser(clap::value_parser!(f64)),
         )
         .arg(
-            Arg::new("slow")
-                .long("slow")
+            Arg::new("ultra-sensitive")
+                .long("ultra-sensitive")
+                .help("Use the ultra-sensitive preset (--minIdentity 75)")
+                .conflicts_with("min-identity")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("sensitive")
+                .long("sensitive")
                 .help("Use the sensitive preset (--minIdentity 78.5)")
                 .conflicts_with("min-identity")
                 .action(ArgAction::SetTrue),
@@ -131,7 +139,7 @@ fn main() -> Result<()> {
         )
         .group(
             ArgGroup::new("identity-preset")
-                .args(["slow", "fast", "ultrafast"])
+                .args(["ultra-sensitive", "sensitive", "fast", "ultrafast"])
                 .multiple(false),
         )
         .arg(
@@ -305,7 +313,8 @@ fn main() -> Result<()> {
     let fragment_len = *m.get_one::<usize>("fragment-len").unwrap();
     let min_identity = resolve_min_identity(
         *m.get_one::<f64>("min-identity").unwrap(),
-        m.get_flag("slow"),
+        m.get_flag("ultra-sensitive"),
+        m.get_flag("sensitive"),
         m.get_flag("fast"),
         m.get_flag("ultrafast"),
     );
@@ -511,11 +520,19 @@ fn input_paths(single: Option<PathBuf>, list: Option<PathBuf>) -> Result<Vec<Pat
     }
 }
 
-fn resolve_min_identity(configured: f64, slow: bool, fast: bool, ultrafast: bool) -> f64 {
-    debug_assert!((slow as u8 + fast as u8 + ultrafast as u8) <= 1);
+fn resolve_min_identity(
+    configured: f64,
+    ultra_sensitive: bool,
+    sensitive: bool,
+    fast: bool,
+    ultrafast: bool,
+) -> f64 {
+    debug_assert!((ultra_sensitive as u8 + sensitive as u8 + fast as u8 + ultrafast as u8) <= 1);
 
-    if slow {
-        SLOW_MIN_IDENTITY
+    if ultra_sensitive {
+        ULTRA_SENSITIVE_MIN_IDENTITY
+    } else if sensitive {
+        SENSITIVE_MIN_IDENTITY
     } else if fast {
         FAST_MIN_IDENTITY
     } else if ultrafast {
@@ -598,10 +615,11 @@ mod tests {
 
     #[test]
     fn identity_presets_resolve_to_documented_values() {
-        assert_eq!(resolve_min_identity(80.0, false, false, false), 80.0);
-        assert_eq!(resolve_min_identity(80.0, true, false, false), 78.5);
-        assert_eq!(resolve_min_identity(80.0, false, true, false), 82.5);
-        assert_eq!(resolve_min_identity(80.0, false, false, true), 87.5);
-        assert_eq!(resolve_min_identity(91.0, false, false, false), 91.0);
+        assert_eq!(resolve_min_identity(80.0, false, false, false, false), 80.0);
+        assert_eq!(resolve_min_identity(80.0, true, false, false, false), 75.0);
+        assert_eq!(resolve_min_identity(80.0, false, true, false, false), 78.5);
+        assert_eq!(resolve_min_identity(80.0, false, false, true, false), 82.5);
+        assert_eq!(resolve_min_identity(80.0, false, false, false, true), 87.5);
+        assert_eq!(resolve_min_identity(91.0, false, false, false, false), 91.0);
     }
 }
