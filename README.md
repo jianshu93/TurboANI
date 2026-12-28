@@ -231,7 +231,7 @@ FastANI compatibility mode is a separate binary that implements the original Fas
 - `-k 16`
 - `--minIdentity 80`
 - `--ultra-sensitive` for the `--minIdentity 75` preset.
-- `--sensitive` for the `--minIdentity 78.5` preset.
+- `--sensitive` for the `--minIdentity 77.5` preset.
 - `--fast` for the `--minIdentity 82.5` preset.
 - `--ultrafast` for the `--minIdentity 87.5` preset.
 - `--minFraction 0.2`

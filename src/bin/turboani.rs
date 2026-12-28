@@ -16,7 +16,7 @@ For citing TurboANI, please see:
 "#;
 
 const ULTRA_SENSITIVE_MIN_IDENTITY: f64 = 75.0;
-const SENSITIVE_MIN_IDENTITY: f64 = 78.5;
+const SENSITIVE_MIN_IDENTITY: f64 = 77.5;
 const FAST_MIN_IDENTITY: f64 = 82.5;
 const ULTRAFAST_MIN_IDENTITY: f64 = 87.5;
 
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
         .arg(
             Arg::new("sensitive")
                 .long("sensitive")
-                .help("Use the sensitive preset (--minIdentity 78.5)")
+                .help("Use the sensitive preset (--minIdentity 77.5)")
                 .conflicts_with("min-identity")
                 .action(ArgAction::SetTrue),
         )
@@ -617,7 +617,7 @@ mod tests {
     fn identity_presets_resolve_to_documented_values() {
         assert_eq!(resolve_min_identity(80.0, false, false, false, false), 80.0);
         assert_eq!(resolve_min_identity(80.0, true, false, false, false), 75.0);
-        assert_eq!(resolve_min_identity(80.0, false, true, false, false), 78.5);
+        assert_eq!(resolve_min_identity(80.0, false, true, false, false), 77.5);
         assert_eq!(resolve_min_identity(80.0, false, false, true, false), 82.5);
         assert_eq!(resolve_min_identity(80.0, false, false, false, true), 87.5);
         assert_eq!(resolve_min_identity(91.0, false, false, false, false), 91.0);
