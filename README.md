@@ -115,10 +115,12 @@ cargo build --release --bin anib
 
 With one list, ANIb computes the off-diagonal upper triangle. With two
 lists it computes the full rectangular comparison unless `--triangle` is
-requested for identical, identically ordered lists. Pairs with fewer than
-50 reciprocal hits are omitted by default. The tab-separated output has no
-header and contains query, reference, ANI (%), standard deviation (percentage
-points), reciprocal hit count, and the smaller of the two fragment counts.
+requested for identical, identically ordered lists. Genome pairs run sequentially;
+`--threads` sets the LOSAT thread count for each directional search within a pair.
+Pairs with fewer than 50 reciprocal hits are omitted by default. The
+tab-separated output has no header and contains query, reference, ANI (%),
+standard deviation (percentage points), reciprocal hit count, and the smaller
+of the two fragment counts.
 
 Build with `--features visual` to enable single-pair `--visualize pair.pdf`.
 Use `anib --help` for fragment, alignment, and reporting options.

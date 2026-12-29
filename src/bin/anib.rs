@@ -1,9 +1,6 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::thread;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Arg, ArgAction, ArgGroup, Command};
 use indicatif::{ProgressBar, ProgressStyle};
 use turboani::anib::{
@@ -148,7 +145,7 @@ fn cli_command() -> Command {
             Arg::new("threads")
                 .short('t')
                 .long("threads")
-                .help("Number of threads. Defaults to all logical CPU cores")
+                .help("Threads per genome pair. Pairs run sequentially. Defaults to all logical CPU cores")
                 .value_name("THREADS")
                 .value_parser(clap::value_parser!(usize)),
         )
@@ -293,66 +290,23 @@ fn compare_pairs(
     threads: usize,
     progress: &ProgressBar,
 ) -> Result<Vec<PairComparison>> {
-    if pair_indices.len() == 1 {
-        let (query_index, reference_index) = pair_indices[0];
-        let comparison = compare_pair(
+    let keep_alignments = pair_indices.len() == 1;
+    let mut comparisons = Vec::with_capacity(pair_indices.len());
+    for &(query_index, reference_index) in pair_indices {
+        let mut comparison = compare_pair(
             &query_paths[query_index],
             &reference_paths[reference_index],
             config,
             threads,
         )?;
+        if let Some(result) = comparison.result.as_mut().filter(|_| !keep_alignments) {
+            result.mappings = Vec::new();
+            result.reciprocal_rows = Vec::new();
+        }
+        comparisons.push(comparison);
         progress.inc(1);
-        return Ok(vec![comparison]);
     }
-
-    let next = AtomicUsize::new(0);
-    let worker_count = threads.min(pair_indices.len());
-    let (sender, receiver) = mpsc::channel::<(usize, Result<PairComparison>)>();
-
-    thread::scope(|scope| -> Result<Vec<PairComparison>> {
-        for _ in 0..worker_count {
-            let sender = sender.clone();
-            let next = &next;
-            scope.spawn(move || {
-                loop {
-                    let pair_index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(query_index, reference_index)) = pair_indices.get(pair_index) else {
-                        break;
-                    };
-                    let result = compare_pair(
-                        &query_paths[query_index],
-                        &reference_paths[reference_index],
-                        config,
-                        1,
-                    );
-                    let result = result.map(|mut comparison| {
-                        if let Some(result) = &mut comparison.result {
-                            result.mappings = Vec::new();
-                            result.reciprocal_rows = Vec::new();
-                        }
-                        comparison
-                    });
-                    if sender.send((pair_index, result)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(sender);
-
-        let mut ordered = (0..pair_indices.len()).map(|_| None).collect::<Vec<_>>();
-        for _ in 0..pair_indices.len() {
-            let (pair_index, comparison) = receiver
-                .recv()
-                .context("a list-comparison worker stopped unexpectedly")?;
-            ordered[pair_index] = Some(comparison?);
-            progress.inc(1);
-        }
-        ordered
-            .into_iter()
-            .map(|comparison| comparison.context("missing pair-comparison result"))
-            .collect()
-    })
+    Ok(comparisons)
 }
 
 fn main() -> Result<()> {

@@ -2,9 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn anib() -> Command {
+fn anib(threads: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anib"));
-    cmd.args(["--threads", "2", "--hits", "1", "--no-progress"]);
+    cmd.args(["--threads", threads, "--hits", "1", "--no-progress"]);
     cmd
 }
 
@@ -37,7 +37,7 @@ fn anib_single_pair_and_list_modes() {
     let dir = tempfile::tempdir().unwrap();
     let [a, b, c] = make_genomes(dir.path());
     let pair = dir.path().join("pair.tsv");
-    run(anib()
+    run(anib("2")
         .arg("-q")
         .arg(&a)
         .arg("-r")
@@ -55,13 +55,17 @@ fn anib_single_pair_and_list_modes() {
     )
     .unwrap();
     let triangle = dir.path().join("triangle.tsv");
-    run(anib().arg("--ql").arg(&list).arg("-o").arg(&triangle));
+    run(anib("2").arg("--ql").arg(&list).arg("-o").arg(&triangle));
     let triangle = fs::read_to_string(triangle).unwrap();
     assert!(triangle.starts_with(&pair));
     assert_eq!(triangle.lines().count(), 3);
 
+    let serial = dir.path().join("triangle_one_thread.tsv");
+    run(anib("1").arg("--ql").arg(&list).arg("-o").arg(&serial));
+    assert_eq!(fs::read(serial).unwrap(), triangle.as_bytes());
+
     let full = dir.path().join("full.tsv");
-    run(anib()
+    run(anib("2")
         .arg("--ql")
         .arg(&list)
         .arg("--rl")
@@ -83,7 +87,7 @@ fn anib_writes_single_pair_visualization() {
     let dir = tempfile::tempdir().unwrap();
     let [a, b, _] = make_genomes(dir.path());
     let stem = dir.path().join("anib");
-    run(anib()
+    run(anib("2")
         .arg("-q")
         .arg(a)
         .arg("-r")
